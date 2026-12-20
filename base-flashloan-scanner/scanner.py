@@ -50,23 +50,24 @@ def fetch_pools() -> list[Pool]:
         base_address = _address(base.get("address"))
         quote_address = _address(quote.get("address"))
 
-        # Only accept the canonical Base WETH/USDC pair, in either orientation.
+        # Accept only the canonical Base WETH/USDC pair, in either orientation.
         if {base_address, quote_address} != {WETH, USDC}:
             continue
 
         try:
-            price_native = float(pair.get("priceNative") or 0)
             liquidity = float((pair.get("liquidity") or {}).get("usd") or 0)
-        except (TypeError, ValueError):
+            if base_address == WETH:
+                # priceUsd is the USD value of one base token (WETH).
+                price = float(pair.get("priceUsd") or 0)
+            else:
+                # Here base is USDC and quote is WETH; priceNative is
+                # WETH per USDC, so invert it to obtain USDC per WETH.
+                price_native = float(pair.get("priceNative") or 0)
+                price = 1.0 / price_native if price_native > 0 else 0
+        except (TypeError, ValueError, ZeroDivisionError):
             continue
 
-        if price_native <= 0 or liquidity < MIN_LIQUIDITY_USD:
-            continue
-
-        # DexScreener priceNative is the base-token price in quote-token units.
-        # Normalize to USDC per WETH regardless of pair orientation.
-        price = price_native if base_address == WETH else 1.0 / price_native
-        if price <= 0:
+        if price <= 0 or liquidity < MIN_LIQUIDITY_USD:
             continue
 
         pools.append(
@@ -79,7 +80,6 @@ def fetch_pools() -> list[Pool]:
             )
         )
 
-    # A pair can appear more than once in an API response; keep one record.
     unique = {pool.pair_address.lower(): pool for pool in pools}
     return sorted(unique.values(), key=lambda p: p.price_usdc_per_weth)
 
@@ -87,8 +87,8 @@ def fetch_pools() -> list[Pool]:
 def main() -> int:
     print("BASE FLASH-LOAN SCANNER | READ-ONLY DISCOVERY")
     print("Network: Base Mainnet (8453)")
-    print(f"Pair: WETH / native USDC | Minimum pool liquidity: \\${MIN_LIQUIDITY_USD:,.0f}")
-    print("Safety: no wallet access, signing, approvals, or transactions.\\n")
+    print(f"Pair: WETH / native USDC | Minimum pool liquidity: ${MIN_LIQUIDITY_USD:,.0f}")
+    print("Safety: no wallet access, signing, approvals, or transactions.\n")
 
     try:
         pools = fetch_pools()
@@ -103,12 +103,12 @@ def main() -> int:
         print(f"Found {len(pools)} qualifying pool(s). Need at least two to compare.")
         return 0
 
-    print(f"Found {len(pools)} qualifying pools:\\n")
+    print(f"Found {len(pools)} qualifying pools:\n")
     for pool in pools:
         print(
             f"{pool.dex:18} "
             f"{pool.price_usdc_per_weth:>12,.4f} USDC/WETH  "
-            f"liquidity \\${pool.liquidity_usd:>12,.0f}  "
+            f"liquidity ${pool.liquidity_usd:>12,.0f}  "
             f"pair {pool.pair_address}"
         )
         if pool.url:
@@ -119,12 +119,12 @@ def main() -> int:
         (richest.price_usdc_per_weth / cheapest.price_usdc_per_weth) - 1.0
     ) * 10_000
 
-    print("\\nObserved spot-price dispersion:")
+    print("\nObserved spot-price dispersion:")
     print(f"  Low:  {cheapest.price_usdc_per_weth:,.4f} USDC/WETH ({cheapest.dex})")
     print(f"  High: {richest.price_usdc_per_weth:,.4f} USDC/WETH ({richest.dex})")
     print(f"  Spread: {spread_bps:,.2f} bps")
 
-    print("\\nNOT AN EXECUTABLE OPPORTUNITY.")
+    print("\nNOT AN EXECUTABLE OPPORTUNITY.")
     print(
         "This result is not size-aware and excludes swap fees, price impact, "
         "flash-loan premium, gas/L2 fees, MEV, reverts, and sponsor eligibility."
