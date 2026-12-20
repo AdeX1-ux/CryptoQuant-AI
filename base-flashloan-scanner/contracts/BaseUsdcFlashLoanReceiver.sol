@@ -1,36 +1,23 @@
 // SPDX-License-Identifier: MIT
 pragma solidity ^0.8.24;
 
-/// @notice Minimal Aave V3 interfaces. The Pool is resolved from the provider
-///         at call time so an Aave Pool proxy upgrade is not hard-coded here.
 interface IPoolAddressesProvider {
     function getPool() external view returns (address);
 }
 
 interface IAaveV3Pool {
-    function flashLoanSimple(
-        address receiverAddress,
-        address asset,
-        uint256 amount,
-        bytes calldata params,
-        uint16 referralCode
-    ) external;
+    function flashLoanSimple(address receiverAddress, address asset, uint256 amount, bytes calldata params, uint16 referralCode) external;
 }
 
 interface IERC20Minimal {
     function balanceOf(address account) external view returns (uint256);
-    function allowance(address owner, address spender) external view returns (uint256);
     function approve(address spender, uint256 amount) external returns (bool);
     function transfer(address to, uint256 amount) external returns (bool);
 }
 
-/// @title BaseUsdcFlashLoanReceiver
-/// @notice Conservative Aave V3 flashLoanSimple receiver for Base native USDC.
-/// @dev This is an un-deployed integration scaffold. It has no built-in DEX
-///      router and cannot discover profitable routes. The owner must explicitly
-///      allowlist a router and provide its calldata. Never allowlist an
-///      unreviewed router. Gas sponsorship is an off-chain ERC-4337 concern;
-///      this contract cannot prove that the initiating UserOperation is free.
+/// @notice Un-deployed Aave V3 Base native-USDC flashLoanSimple receiver.
+/// @dev DEX route execution is intentionally limited to owner-allowlisted routers.
+///      Gas sponsorship is an off-chain ERC-4337 condition and is NOT proven here.
 contract BaseUsdcFlashLoanReceiver {
     error Unauthorized();
     error WrongChain();
@@ -38,7 +25,7 @@ contract BaseUsdcFlashLoanReceiver {
     error InvalidAmount();
     error RouterNotAllowed();
     error InvalidCallback();
-    error LoanNotActive();
+    error LoanAlreadyActive();
     error InsufficientProfit(uint256 actual, uint256 required);
     error TokenCallFailed();
     error RouteCallFailed(bytes reason);
@@ -68,37 +55,32 @@ contract BaseUsdcFlashLoanReceiver {
         _;
     }
 
-    constructor(address addressesProvider, address profitRecipient) {
+    /// @param owner The controlling account. For sponsored use, this should be
+    ///        the ERC-4337 smart account controlled by the user's MetaMask EOA.
+    constructor(address addressesProvider, address owner, address profitRecipient) {
         if (block.chainid != BASE_CHAIN_ID) revert WrongChain();
-        if (addressesProvider == address(0) || profitRecipient == address(0)) {
+        if (addressesProvider == address(0) || owner == address(0) || profitRecipient == address(0)) {
             revert InvalidAddress();
         }
         ADDRESSES_PROVIDER = IPoolAddressesProvider(addressesProvider);
-        OWNER = msg.sender;
+        OWNER = owner;
         PROFIT_RECIPIENT = profitRecipient;
     }
 
-    /// @notice Allow or revoke a DEX router. This is a high-trust owner action.
     function setRouterAllowed(address router, bool allowed) external onlyOwner {
         if (router == address(0)) revert InvalidAddress();
         allowedRouter[router] = allowed;
         emit RouterPermissionChanged(router, allowed);
     }
 
-    /// @notice Initiate a single-asset USDC flash loan.
-    /// @param amount USDC amount in 6-decimal base units.
-    /// @param router An explicitly allowlisted DEX/router contract.
-    /// @param routeData Router-specific calldata that must swap back into USDC.
-    /// @param minProfit Minimum profit in USDC base units, net of Aave premium
-    ///                  but not net of the off-chain gas bill.
-    function startFlashLoan(
-        uint256 amount,
-        address router,
-        bytes calldata routeData,
-        uint256 minProfit
-    ) external onlyOwner {
+    /// @notice Request a one-asset USDC flash loan. minProfit is denominated in
+    ///         USDC base units and is checked after Aave premium, before gas.
+    function startFlashLoan(uint256 amount, address router, bytes calldata routeData, uint256 minProfit)
+        external
+        onlyOwner
+    {
         if (block.chainid != BASE_CHAIN_ID) revert WrongChain();
-        if (loanActive) revert LoanNotActive();
+        if (loanActive) revert LoanAlreadyActive();
         if (amount == 0 || router == address(0)) revert InvalidAmount();
         if (!allowedRouter[router]) revert RouterNotAllowed();
 
@@ -110,11 +92,8 @@ contract BaseUsdcFlashLoanReceiver {
         pendingRouteData = routeData;
 
         emit FlashLoanRequested(amount, router, minProfit);
-        IAaveV3Pool(ADDRESSES_PROVIDER.getPool()).flashLoanSimple(
-            address(this), USDC, amount, bytes(""), 0
-        );
+        IAaveV3Pool(ADDRESSES_PROVIDER.getPool()).flashLoanSimple(address(this), USDC, amount, bytes(""), 0);
 
-        // The Pool pulls amount + premium after executeOperation returns.
         loanActive = false;
         expectedRouter = address(0);
         expectedAmount = 0;
@@ -123,7 +102,6 @@ contract BaseUsdcFlashLoanReceiver {
         delete pendingRouteData;
     }
 
-    /// @notice Aave V3 callback. Only the currently registered Pool may call it.
     function executeOperation(
         address asset,
         uint256 amount,
@@ -138,7 +116,6 @@ contract BaseUsdcFlashLoanReceiver {
         IERC20Minimal token = IERC20Minimal(USDC);
         address router = expectedRouter;
 
-        // Give only the approved router an exact, temporary allowance.
         _forceApprove(token, router, amount);
         (bool ok, bytes memory reason) = router.call(pendingRouteData);
         _forceApprove(token, router, 0);
@@ -155,11 +132,8 @@ contract BaseUsdcFlashLoanReceiver {
         }
 
         uint256 profit = balanceAfterRoute - startingBalance - owed;
-        if (profit > 0 && !_safeTransfer(token, PROFIT_RECIPIENT, profit)) {
-            revert TokenCallFailed();
-        }
+        if (profit > 0 && !_safeTransfer(token, PROFIT_RECIPIENT, profit)) revert TokenCallFailed();
 
-        // Aave pulls the principal plus premium after this callback returns.
         _forceApprove(token, msg.sender, owed);
         emit ArbitrageSettled(amount, premium, profit, PROFIT_RECIPIENT);
         return true;
@@ -170,19 +144,13 @@ contract BaseUsdcFlashLoanReceiver {
         if (value != 0 && !_safeApprove(token, spender, value)) revert TokenCallFailed();
     }
 
-    function _safeApprove(IERC20Minimal token, address spender, uint256 value)
-        private
-        returns (bool)
-    {
+    function _safeApprove(IERC20Minimal token, address spender, uint256 value) private returns (bool) {
         (bool success, bytes memory data) =
             address(token).call(abi.encodeCall(IERC20Minimal.approve, (spender, value)));
         return success && (data.length == 0 || abi.decode(data, (bool)));
     }
 
-    function _safeTransfer(IERC20Minimal token, address to, uint256 value)
-        private
-        returns (bool)
-    {
+    function _safeTransfer(IERC20Minimal token, address to, uint256 value) private returns (bool) {
         (bool success, bytes memory data) =
             address(token).call(abi.encodeCall(IERC20Minimal.transfer, (to, value)));
         return success && (data.length == 0 || abi.decode(data, (bool)));
